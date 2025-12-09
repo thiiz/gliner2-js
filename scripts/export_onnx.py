@@ -7,7 +7,7 @@ Usage:
     pip install torch onnx onnxruntime safetensors transformers gliner gliner2
 
     # Then run:
-    python scripts/export_onnx.py --model fastino/gliner2-base-v1 --output ./gliner2-js/models
+    python scripts/export_onnx.py --model fastino/gliner2-base-v1 --output ./models
 """
 
 import argparse
@@ -171,7 +171,7 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        default="./gliner2-js/models/gliner2-base",
+        default="./models/gliner2-base",
         help="Output directory for ONNX model"
     )
     parser.add_argument(

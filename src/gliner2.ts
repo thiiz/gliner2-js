@@ -10,7 +10,7 @@ import { ModelRunner } from './inference.js';
 import { Schema, createSchema, type FieldDType } from './schema.js';
 import { preprocessForInference } from './schema-transformer.js';
 import { tokenize } from './tokenizer.js';
-import { sigmoid, extractClassification, type EntityResult } from './post-process.js';
+import { extractClassification, type EntityResult } from './post-process.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -86,27 +86,6 @@ function cosineSimilarity(a: Float32Array, b: Float32Array, offset1: number, off
 function getEmbedding(embeddings: Float32Array, tokenIdx: number, hiddenSize: number): Float32Array {
   const start = tokenIdx * hiddenSize;
   return embeddings.slice(start, start + hiddenSize);
-}
-
-/**
- * Compute span representation by concatenating/averaging start and end embeddings.
- */
-function computeSpanEmbedding(
-  embeddings: Float32Array,
-  startIdx: number,
-  endIdx: number,
-  hiddenSize: number
-): Float32Array {
-  // Simple approach: average of start and end token embeddings
-  const result = new Float32Array(hiddenSize);
-  const startOffset = startIdx * hiddenSize;
-  const endOffset = endIdx * hiddenSize;
-
-  for (let i = 0; i < hiddenSize; i++) {
-    result[i] = (embeddings[startOffset + i] + embeddings[endOffset + i]) / 2;
-  }
-
-  return result;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -187,15 +166,12 @@ export class GLiNER2 {
     entityTypes: string[] | Record<string, string>,
     options: GLiNER2Options = {}
   ): Promise<ExtractEntitiesResult> {
-    const { threshold = 0.5 } = options;
+    const { threshold = 0.3 } = options;
 
     // Normalize entity types
     const entityTypesList = Array.isArray(entityTypes)
       ? entityTypes
       : Object.keys(entityTypes);
-
-    // Entity descriptions are used in schema building
-    void (Array.isArray(entityTypes) ? {} : entityTypes);
 
     // Build schema
     const schema = this.createSchema().entities(entityTypes);
@@ -203,8 +179,6 @@ export class GLiNER2 {
 
     // Preprocess to get token structure
     const { tokens: combinedTokens } = preprocessForInference(text, schemaDict);
-
-    // Encode the combined input using HuggingFace tokenizer
 
     // Build the full input string with schema tokens
     const fullInput = combinedTokens.join(' ');
@@ -215,120 +189,199 @@ export class GLiNER2 {
     const embeddings = result.lastHiddenState;
     const seqLen = result.shape[1];
 
-    // Find entity type token positions in the encoded sequence
-    // Entity types appear after [E] tokens in the schema
-    const entityTypePositions: Map<string, number[]> = new Map();
-
-    for (const entityType of entityTypesList) {
-      entityTypePositions.set(entityType, []);
-    }
-
-    // Search for entity type tokens in the encoded sequence
     const tokenStrings = encoded.tokens;
-    for (let i = 0; i < tokenStrings.length; i++) {
-      const token = tokenStrings[i].replace(/^▁/, '').toLowerCase(); // Remove SentencePiece prefix
+    const inputIds = encoded.inputIds;
 
-      for (const entityType of entityTypesList) {
-        if (entityType.toLowerCase().includes(token) || token.includes(entityType.toLowerCase())) {
-          const positions = entityTypePositions.get(entityType) || [];
-          positions.push(i);
-          entityTypePositions.set(entityType, positions);
+    // Special token IDs (from debug output)
+    const E_TOKEN_ID = 128005n;  // [E] token
+    const SEP_TEXT_TOKEN_ID = 128002n;  // [SEP_TEXT] token
+
+    // Find [E] token positions and map to entity types
+    // Entity type embedding is at position right after [E]
+    const entityTypePositions: Map<string, number> = new Map();
+    let entityTypeIndex = 0;
+
+    for (let i = 0; i < inputIds.length - 1; i++) {
+      if (inputIds[i] === E_TOKEN_ID) {
+        // The entity type is at position i+1
+        if (entityTypeIndex < entityTypesList.length) {
+          entityTypePositions.set(entityTypesList[entityTypeIndex], i + 1);
+          entityTypeIndex++;
         }
       }
     }
 
-    // Find the text region in the encoded sequence
-    // Look for [SEP_TEXT] marker or estimate based on token positions
+    // Find [SEP_TEXT] position - text starts after this
     let textStartIdx = -1;
-
-    for (let i = 0; i < tokenStrings.length; i++) {
-      const token = tokenStrings[i].toLowerCase().replace(/^▁/, '');
-      if (token === 'sep' && i > 0 && tokenStrings[i - 1]?.toLowerCase().includes('[')) {
-        // Found potential separator
+    for (let i = 0; i < inputIds.length; i++) {
+      if (inputIds[i] === SEP_TEXT_TOKEN_ID) {
         textStartIdx = i + 1;
-      }
-      // Also look for the text itself
-      if (token === text.slice(0, Math.min(5, text.length)).toLowerCase().replace(/\s+/g, '')) {
-        textStartIdx = i;
         break;
       }
     }
 
-    // Fallback: estimate text start position
     if (textStartIdx === -1) {
-      // Rough estimate: schema usually takes about half the sequence
-      textStartIdx = Math.floor(seqLen * 0.3);
+      // Fallback: estimate based on token content
+      for (let i = 0; i < tokenStrings.length; i++) {
+        if (tokenStrings[i] === '[SEP_TEXT]') {
+          textStartIdx = i + 1;
+          break;
+        }
+      }
+    }
+
+    if (textStartIdx === -1) {
+      console.warn('Could not find [SEP_TEXT] token, using fallback');
+      textStartIdx = Math.floor(seqLen * 0.4);
+    }
+
+    // Find text end (before [SEP])
+    let textEndIdx = seqLen - 1;
+    for (let i = textStartIdx; i < inputIds.length; i++) {
+      if (inputIds[i] === 2n) {  // [SEP] token
+        textEndIdx = i;
+        break;
+      }
+    }
+
+    // Get entity type embeddings
+    const entityTypeEmbeddings: Map<string, Float32Array> = new Map();
+    for (const [entityType, pos] of entityTypePositions) {
+      const emb = getEmbedding(embeddings, pos, this.hiddenSize);
+      entityTypeEmbeddings.set(entityType, emb);
+    }
+
+    // Build word boundaries from subword tokens
+    // Tokens starting with ▁ indicate word start in SentencePiece
+    interface WordBoundary {
+      startTokenIdx: number;
+      endTokenIdx: number;  // inclusive
+      text: string;
+    }
+
+    const wordBoundaries: WordBoundary[] = [];
+    let currentWordStart = textStartIdx;
+    let currentWordText = '';
+
+    for (let i = textStartIdx; i < textEndIdx; i++) {
+      const token = tokenStrings[i];
+      const isWordStart = token.startsWith('▁') || i === textStartIdx;
+
+      if (isWordStart && i > textStartIdx) {
+        // Save previous word
+        if (currentWordText) {
+          wordBoundaries.push({
+            startTokenIdx: currentWordStart,
+            endTokenIdx: i - 1,
+            text: currentWordText.replace(/^▁/, ''),
+          });
+        }
+        currentWordStart = i;
+        currentWordText = token;
+      } else {
+        currentWordText += token;
+      }
+    }
+
+    // Don't forget the last word
+    if (currentWordText) {
+      wordBoundaries.push({
+        startTokenIdx: currentWordStart,
+        endTokenIdx: textEndIdx - 1,
+        text: currentWordText.replace(/^▁/, ''),
+      });
     }
 
     // Tokenize the original text to get character offsets
     const originalTextTokens = tokenize(text, true);
 
-    // Compute entity type embeddings (average of all positions for each type)
-    const entityTypeEmbeddings: Map<string, Float32Array> = new Map();
-
-    for (const [entityType, positions] of entityTypePositions) {
-      if (positions.length === 0) {
-        // Fallback: use a zero vector (will result in low scores)
-        entityTypeEmbeddings.set(entityType, new Float32Array(this.hiddenSize));
-        continue;
-      }
-
-      const avgEmbedding = new Float32Array(this.hiddenSize);
-      for (const pos of positions) {
-        const emb = getEmbedding(embeddings, pos, this.hiddenSize);
-        for (let i = 0; i < this.hiddenSize; i++) {
-          avgEmbedding[i] += emb[i];
-        }
-      }
-      for (let i = 0; i < this.hiddenSize; i++) {
-        avgEmbedding[i] /= positions.length;
-      }
-      entityTypeEmbeddings.set(entityType, avgEmbedding);
-    }
-
-    // Extract spans from the text region and score against entity types
-    const result_entities: Record<string, EntityResult[]> = {};
+    // Extract spans at word boundaries and score against entity types
+    const resultEntities: Record<string, EntityResult[]> = {};
     for (const entityType of entityTypesList) {
-      result_entities[entityType] = [];
+      resultEntities[entityType] = [];
     }
 
-    const numTextTokens = Math.min(originalTextTokens.length, seqLen - textStartIdx - 1);
+    const numWords = Math.min(wordBoundaries.length, originalTextTokens.length);
 
-    // For each possible span in the text region
-    for (let start = 0; start < numTextTokens; start++) {
-      for (let width = 0; width < this.maxWidth && start + width < numTextTokens; width++) {
-        const end = start + width;
-        const textTokenStart = textStartIdx + start;
-        const textTokenEnd = textStartIdx + end;
+    // For each possible span (in terms of words)
+    for (let startWord = 0; startWord < numWords; startWord++) {
+      for (let spanWidth = 0; spanWidth < this.maxWidth && startWord + spanWidth < numWords; spanWidth++) {
+        const endWord = startWord + spanWidth;
 
-        if (textTokenEnd >= seqLen) continue;
+        // Get token indices for this span
+        const startTokenIdx = wordBoundaries[startWord].startTokenIdx;
+        const endTokenIdx = wordBoundaries[endWord].endTokenIdx;
 
-        // Compute span embedding
-        const spanEmb = computeSpanEmbedding(embeddings, textTokenStart, textTokenEnd, this.hiddenSize);
+        if (endTokenIdx >= seqLen) continue;
 
-        // Score against each entity type
+        // Compute span embedding using start and end token embeddings
+        // GLiNER uses: span_repr = FFN(concat(start_emb, end_emb))
+        // We approximate with: span_repr = (start_emb + end_emb) / 2
+        const startEmb = getEmbedding(embeddings, startTokenIdx, this.hiddenSize);
+        const endEmb = getEmbedding(embeddings, endTokenIdx, this.hiddenSize);
+
+        const spanEmb = new Float32Array(this.hiddenSize);
+        let spanNorm = 0;
+        for (let i = 0; i < this.hiddenSize; i++) {
+          spanEmb[i] = (startEmb[i] + endEmb[i]) / 2;
+          spanNorm += spanEmb[i] * spanEmb[i];
+        }
+        spanNorm = Math.sqrt(spanNorm);
+
+        // Compute cosine similarity with each entity type
+        // and find the best match using winner-takes-all
+        let bestType = '';
+        let bestScore = -Infinity;
+        let secondBestScore = -Infinity;
+
         for (const [entityType, typeEmb] of entityTypeEmbeddings) {
-          const similarity = cosineSimilarity(
-            spanEmb, typeEmb, 0, 0, this.hiddenSize
-          );
+          // Cosine similarity
+          let dotProduct = 0;
+          let typeNorm = 0;
+          for (let i = 0; i < this.hiddenSize; i++) {
+            dotProduct += spanEmb[i] * typeEmb[i];
+            typeNorm += typeEmb[i] * typeEmb[i];
+          }
+          typeNorm = Math.sqrt(typeNorm);
 
-          // Convert similarity to probability-like score
-          const score = sigmoid(similarity * 5); // Scale similarity for sigmoid
+          const cosSim = dotProduct / (spanNorm * typeNorm);
 
-          if (score >= threshold) {
-            // Map back to original text positions
-            if (start < originalTextTokens.length && end < originalTextTokens.length) {
-              const startChar = originalTextTokens[start].start;
-              const endChar = originalTextTokens[end].end;
-              const entityText = text.slice(startChar, endChar);
+          if (cosSim > bestScore) {
+            secondBestScore = bestScore;
+            bestScore = cosSim;
+            bestType = entityType;
+          } else if (cosSim > secondBestScore) {
+            secondBestScore = cosSim;
+          }
+        }
 
-              result_entities[entityType].push({
-                text: entityText,
-                start: startChar,
-                end: endChar,
-                score,
-              });
-            }
+        // Apply span length penalty (prefer shorter spans)
+        const spanLength = endWord - startWord + 1;
+        const lengthPenalty = 0.015 * (spanLength - 1);
+        const adjustedScore = bestScore - lengthPenalty;
+
+        // Require a minimum margin over the second best type
+        const margin = bestScore - secondBestScore;
+        const marginThreshold = 0.003; // Small margin required
+
+        // Only add if:
+        // 1. Adjusted score exceeds threshold
+        // 2. There's some margin over the second best type
+        const adjustedThreshold = 0.92 + threshold * 0.03; // threshold=0.3 -> 0.929, threshold=0.5 -> 0.935
+
+        if (adjustedScore >= adjustedThreshold && margin >= marginThreshold && bestType) {
+          // Map back to original text positions
+          if (startWord < originalTextTokens.length && endWord < originalTextTokens.length) {
+            const startChar = originalTextTokens[startWord].start;
+            const endChar = originalTextTokens[endWord].end;
+            const entityText = text.slice(startChar, endChar);
+
+            resultEntities[bestType].push({
+              text: entityText,
+              start: startChar,
+              end: endChar,
+              score: adjustedScore,
+            });
           }
         }
       }
@@ -337,7 +390,7 @@ export class GLiNER2 {
     // Remove overlapping entities (keep highest score) and sort
     const finalEntities: Record<string, string[]> = {};
 
-    for (const [entityType, entities] of Object.entries(result_entities)) {
+    for (const [entityType, entities] of Object.entries(resultEntities)) {
       // Sort by score descending
       entities.sort((a, b) => b.score - a.score);
 

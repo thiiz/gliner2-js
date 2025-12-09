@@ -6,6 +6,7 @@
 
 import * as ort from 'onnxruntime-node';
 import * as fs from 'node:fs';
+import { AutoTokenizer, type PreTrainedTokenizer } from '@huggingface/transformers';
 
 export interface ModelConfig {
   maxWidth: number;
@@ -17,13 +18,19 @@ export interface InferenceResult {
   shape: number[];
 }
 
+export interface EncodedInput {
+  inputIds: bigint[];
+  attentionMask: bigint[];
+  tokens: string[];
+}
+
 /**
  * ONNX Model Runner for GLiNER2.
  */
 export class ModelRunner {
   private session: ort.InferenceSession | null = null;
   private config: ModelConfig;
-  private tokenizer: Tokenizer | null = null;
+  private hfTokenizer: PreTrainedTokenizer | null = null;
 
   constructor(config: Partial<ModelConfig> = {}) {
     this.config = {
@@ -47,25 +54,69 @@ export class ModelRunner {
   }
 
   /**
-   * Load tokenizer from tokenizer.json file.
+   * Load tokenizer from a directory containing tokenizer.json and related files.
+   * Uses @huggingface/transformers for proper SentencePiece/Unigram support.
    */
-  async loadTokenizer(tokenizerPath: string): Promise<void> {
-    if (!fs.existsSync(tokenizerPath)) {
-      throw new Error(`Tokenizer file not found: ${tokenizerPath}`);
+  async loadTokenizer(tokenizerDir: string): Promise<void> {
+    // Check if it's a file or directory
+    let dir = tokenizerDir;
+    if (tokenizerDir.endsWith('.json')) {
+      dir = tokenizerDir.replace(/[/\\][^/\\]+\.json$/, '');
     }
 
-    const tokenizerJson = JSON.parse(fs.readFileSync(tokenizerPath, 'utf-8'));
-    this.tokenizer = new Tokenizer(tokenizerJson);
+    if (!fs.existsSync(dir)) {
+      throw new Error(`Tokenizer directory not found: ${dir}`);
+    }
+
+    // Load tokenizer using HuggingFace transformers.js
+    this.hfTokenizer = await AutoTokenizer.from_pretrained(dir, {
+      local_files_only: true,
+    });
   }
 
   /**
-   * Get the loaded tokenizer.
+   * Get the loaded HuggingFace tokenizer.
    */
-  getTokenizer(): Tokenizer {
-    if (!this.tokenizer) {
+  getHFTokenizer(): PreTrainedTokenizer {
+    if (!this.hfTokenizer) {
       throw new Error('Tokenizer not loaded. Call loadTokenizer() first.');
     }
-    return this.tokenizer;
+    return this.hfTokenizer;
+  }
+
+  /**
+   * Encode text using the HuggingFace tokenizer.
+   */
+  encode(text: string, options: { addSpecialTokens?: boolean } = {}): EncodedInput {
+    const tokenizer = this.getHFTokenizer();
+    const { addSpecialTokens = true } = options;
+
+    // Use encode() method which returns number[]
+    const inputIds = tokenizer.encode(text, { add_special_tokens: addSpecialTokens });
+
+    // Create attention mask (all 1s for now)
+    const attentionMask = new Array(inputIds.length).fill(1);
+
+    // Get tokens for debugging/analysis using tokenize method
+    const tokens = tokenizer.tokenize(text, { add_special_tokens: addSpecialTokens });
+
+    return {
+      inputIds: inputIds.map((id: number) => BigInt(id)),
+      attentionMask: attentionMask.map((id: number) => BigInt(id)),
+      tokens: tokens,
+    };
+  }
+
+  /**
+   * Encode a list of tokens (not raw text).
+   */
+  encodeTokens(tokens: string[], options: { addSpecialTokens?: boolean } = {}): EncodedInput {
+    const { addSpecialTokens = true } = options;
+
+    // Join tokens with spaces and encode
+    // This is a simplified approach - for full accuracy, we'd need token-level encoding
+    const text = tokens.join(' ');
+    return this.encode(text, { addSpecialTokens });
   }
 
   /**
@@ -81,9 +132,12 @@ export class ModelRunner {
 
     const seqLen = inputIds.length;
 
-    // Create tensors
-    const inputIdsTensor = new ort.Tensor('int64', inputIds, [1, seqLen]);
-    const attentionMaskTensor = new ort.Tensor('int64', attentionMask, [
+    // Create tensors - ONNX Runtime requires typed arrays
+    const inputIdsTyped = new BigInt64Array(inputIds);
+    const attentionMaskTyped = new BigInt64Array(attentionMask);
+
+    const inputIdsTensor = new ort.Tensor('int64', inputIdsTyped, [1, seqLen]);
+    const attentionMaskTensor = new ort.Tensor('int64', attentionMaskTyped, [
       1,
       seqLen,
     ]);
@@ -107,6 +161,14 @@ export class ModelRunner {
   }
 
   /**
+   * Full inference: encode text and run model.
+   */
+  async infer(text: string): Promise<InferenceResult> {
+    const encoded = this.encode(text);
+    return this.runEncoder(encoded.inputIds, encoded.attentionMask);
+  }
+
+  /**
    * Check if model is loaded.
    */
   isLoaded(): boolean {
@@ -114,10 +176,29 @@ export class ModelRunner {
   }
 
   /**
+   * Check if tokenizer is loaded.
+   */
+  isTokenizerLoaded(): boolean {
+    return this.hfTokenizer !== null;
+  }
+
+  /**
    * Get model configuration.
    */
   getConfig(): ModelConfig {
     return { ...this.config };
+  }
+
+  /**
+   * Update model configuration.
+   */
+  setConfig(config: Partial<ModelConfig>): void {
+    if (config.maxWidth !== undefined) {
+      this.config.maxWidth = config.maxWidth;
+    }
+    if (config.hiddenSize !== undefined) {
+      this.config.hiddenSize = config.hiddenSize;
+    }
   }
 
   /**
@@ -132,7 +213,7 @@ export class ModelRunner {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Simple Tokenizer (based on tokenizer.json format)
+// Simple Tokenizer (kept for backwards compatibility, but prefer HF tokenizer)
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface TokenizerConfig {
@@ -148,6 +229,7 @@ interface TokenizerConfig {
 
 /**
  * Simple tokenizer that handles vocab lookup and special tokens.
+ * @deprecated Use ModelRunner.getHFTokenizer() instead for proper tokenization.
  */
 export class Tokenizer {
   private vocab: Map<string, number>;
